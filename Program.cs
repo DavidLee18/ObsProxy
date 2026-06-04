@@ -22,24 +22,33 @@ if (System.OperatingSystem.IsWindows())
 {
 	builder.Logging.AddEventLog(settings =>
 	{
-		settings.SourceName = "ObsProxyService"; // Matches the name in appsettings.json
+		settings.SourceName = "ObsProxyService";
 	});
 }
 ;
 var app = builder.Build();
 
-app.Logger.LogInformation("Starting ObsProxy on port {Port}; obs-cmd path is {CmdPath}, obs-ws password is {Password}", OBS_PROXY_PORT, OBS_CMD_PATH, OBS_WS_PW);
+app.Logger.LogInformation("Starting ObsProxy on port {Port}; obs-cmd path is {CmdPath}", OBS_PROXY_PORT, OBS_CMD_PATH);
 
-app.MapGet("/", () =>
+// Run obs-cmd with the given subcommand arguments, returning its output or the error.
+// ArgumentList is used (not a single Arguments string) so names with spaces are
+// escaped correctly and there is no shell-injection surface.
+IResult RunObs(params string[] obsArgs)
 {
 	var psi = new ProcessStartInfo
 	{
 		FileName = OBS_CMD_PATH,
-		Arguments = $"-w obsws://localhost:{OBS_WS_PORT}/{OBS_WS_PW} info",
 		UseShellExecute = false,
 		RedirectStandardOutput = true,
 		RedirectStandardError = true,
 	};
+	psi.ArgumentList.Add("-w");
+	psi.ArgumentList.Add($"obsws://localhost:{OBS_WS_PORT}/{OBS_WS_PW}");
+	foreach (var a in obsArgs)
+	{
+		psi.ArgumentList.Add(a);
+	}
+
 	var p = Process.Start(psi);
 	if (p == null)
 	{
@@ -47,84 +56,48 @@ app.MapGet("/", () =>
 	}
 	p.WaitForExit();
 	string err = p.StandardError.ReadToEnd();
-	if (err.Length > 0)
-	{
-		p.Dispose();
-		return Results.InternalServerError(err);
-	}
-	else
-	{
-		string o = p.StandardOutput.ReadToEnd();
-		p.Dispose();
-		return Results.Ok(o);
-	}
-});
+	string outp = p.StandardOutput.ReadToEnd();
+	p.Dispose();
+	return err.Length > 0 ? Results.InternalServerError(err) : Results.Ok(outp);
+}
 
-app.MapDelete("/", () =>
-{
-	var psi = new ProcessStartInfo
-	{
-		FileName = OBS_CMD_PATH,
-		Arguments = $"-w obsws://localhost:{OBS_WS_PORT}/{OBS_WS_PW} streaming stop",
-		UseShellExecute = false,
-		RedirectStandardOutput = true,
-		RedirectStandardError = true,
-	};
-	var p = Process.Start(psi);
-	if (p == null)
-	{
-		return Results.InternalServerError("process spawn failed");
-	}
-	p.WaitForExit();
-	string err = p.StandardError.ReadToEnd();
-	if (err.Length > 0)
-	{
-		p.Dispose();
-		return Results.InternalServerError(err);
-	}
-	else
-	{
-		string o = p.StandardOutput.ReadToEnd();
-		p.Dispose();
-		return Results.Ok(o);
-	}
-});
+// --- Info -------------------------------------------------------------------
+app.MapGet("/info", () => RunObs("info"));
 
-app.MapPost("/", (ObsProxy.ScenePack res) =>
-{
-	var psi = new ProcessStartInfo
-	{
-		FileName = OBS_CMD_PATH,
-		Arguments = $"-w obsws://localhost:{OBS_WS_PORT}/{OBS_WS_PW} scene switch {res.Scene}",
-		UseShellExecute = false,
-		RedirectStandardOutput = true,
-		RedirectStandardError = true,
-	};
-	var p = Process.Start(psi);
-	if (p == null)
-	{
-		return Results.InternalServerError("process spawn failed");
-	}
-	p.WaitForExit();
-	string err = p.StandardError.ReadToEnd();
-	if (err.Length > 0)
-	{
-		p.Dispose();
-		return Results.InternalServerError(err);
-	}
-	else
-	{
-		string o = p.StandardOutput.ReadToEnd();
-		p.Dispose();
-		return Results.Ok(o);
-	}
-});
+// --- Scene ------------------------------------------------------------------
+app.MapGet("/scene/current", () => RunObs("scene", "current"));
+app.MapPost("/scene/switch", (ObsProxy.ScenePack r) => RunObs("scene", "switch", r.Scene));
+
+// --- Scene collection -------------------------------------------------------
+app.MapGet("/scene-collection/current", () => RunObs("scene-collection", "current"));
+app.MapPost("/scene-collection/switch", (ObsProxy.CollectionPack r) => RunObs("scene-collection", "switch", r.Collection));
+
+// --- Streaming --------------------------------------------------------------
+app.MapPost("/streaming/start", () => RunObs("streaming", "start"));
+app.MapPost("/streaming/stop", () => RunObs("streaming", "stop"));
+app.MapPost("/streaming/toggle", () => RunObs("streaming", "toggle"));
+app.MapGet("/streaming/status", () => RunObs("streaming", "status"));
+
+// --- Audio ------------------------------------------------------------------
+app.MapPost("/audio/mute", (ObsProxy.DevicePack r) => RunObs("audio", "mute", r.Device));
+app.MapPost("/audio/unmute", (ObsProxy.DevicePack r) => RunObs("audio", "unmute", r.Device));
+app.MapPost("/audio/toggle", (ObsProxy.DevicePack r) => RunObs("audio", "toggle", r.Device));
+app.MapPost("/audio/status", (ObsProxy.DevicePack r) => RunObs("audio", "status", r.Device));
+
+// --- Scene items (show = enable, hide = disable) ----------------------------
+app.MapPost("/scene-item/show", (ObsProxy.SceneItemPack r) => RunObs("scene-item", "enable", r.Scene, r.Source));
+app.MapPost("/scene-item/hide", (ObsProxy.SceneItemPack r) => RunObs("scene-item", "disable", r.Scene, r.Source));
+app.MapPost("/scene-item/toggle", (ObsProxy.SceneItemPack r) => RunObs("scene-item", "toggle", r.Scene, r.Source));
 
 app.Run();
 
 namespace ObsProxy
 {
 	public record ScenePack(string Scene);
+	public record CollectionPack(string Collection);
+	public record DevicePack(string Device);
+	public record SceneItemPack(string Scene, string Source);
+
 	public class KeepObsCleanService(ILogger<KeepObsCleanService> logger) : BackgroundService
 	{
 		private readonly ILogger<KeepObsCleanService> _logger = logger;
@@ -140,14 +113,10 @@ namespace ObsProxy
 		protected override async Task ExecuteAsync(CancellationToken stoppingToken)
 		{
 			_logger.LogInformation("KeepObsCleanService is starting.");
-
-			stoppingToken.Register(() =>
-				_logger.LogInformation("KeepObsCleanService is stopping."));
+			stoppingToken.Register(() => _logger.LogInformation("KeepObsCleanService is stopping."));
 
 			while (!stoppingToken.IsCancellationRequested)
 			{
-				_logger.LogInformation("KeepObsCleanService is doing background work at: {time}", DateTimeOffset.Now);
-
 				if (Process.GetProcessesByName("obs64.exe").Length == 0)
 				{
 					_logger.LogWarning("OBS is not running. Attempting to clean the remnants.");
@@ -164,10 +133,8 @@ namespace ObsProxy
 						_logger.LogError(ex, "Exception occurred while trying to start OBS");
 					}
 				}
-
 				await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
 			}
-
 			_logger.LogInformation("KeepObsUpService has stopped.");
 		}
 	}
