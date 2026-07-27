@@ -10,6 +10,9 @@ var OBS_CMD_PATH = Environment.GetEnvironmentVariable("OBS_CMD_PATH");
 var OBS_WS_PORT = Environment.GetEnvironmentVariable("OBS_WS_PORT");
 var OBS_WS_PW = Environment.GetEnvironmentVariable("OBS_WS_PW");
 var OBS_PROXY_PORT = Environment.GetEnvironmentVariable("OBS_PROXY_PORT");
+// Optional: destination directory for /image/upload. Not required to boot — only that one route
+// needs it — so it is validated per-request there, not here, and its absence never blocks startup.
+var OBS_IMAGE_DIR = Environment.GetEnvironmentVariable("OBS_IMAGE_DIR");
 
 if (string.IsNullOrEmpty(OBS_CMD_PATH) || string.IsNullOrEmpty(OBS_WS_PORT) || string.IsNullOrEmpty(OBS_WS_PW) || string.IsNullOrEmpty(OBS_PROXY_PORT))
 {
@@ -130,6 +133,58 @@ app.MapPost("/scene-item/toggle", (ObsProxy.SceneItemPack r) => RunObs("scene-it
 
 // --- Advanced Scene Switcher macros (obs-websocket vendor request) ----------
 app.MapPost("/macro/message", (ObsProxy.MessagePack r) => RunVendor("AdvancedSceneSwitcherMessage", new JObject { ["message"] = r.Message }));
+
+// --- Image upload (multipart -> OBS_IMAGE_DIR) ------------------------------
+// The one route that receives a file rather than driving OBS: lvz-extra-tools' obs_upload_image
+// fetches the bytes (from a URL or a local path on its side) and POSTs them here as multipart, with
+// the desired filename in a `filename` form field. We write them into OBS_IMAGE_DIR so a scene's
+// Image source can point at them. DisableAntiforgery because this is a service-to-service call over
+// the tailnet with no browser/antiforgery token.
+app.MapPost("/image/upload", async (HttpRequest request) =>
+{
+	if (string.IsNullOrEmpty(OBS_IMAGE_DIR))
+	{
+		return Results.InternalServerError("OBS_IMAGE_DIR is not set on this machine");
+	}
+	if (!request.HasFormContentType)
+	{
+		return Results.BadRequest("expected multipart/form-data");
+	}
+	var form = await request.ReadFormAsync();
+	var file = form.Files["file"];
+	if (file is null || file.Length == 0)
+	{
+		return Results.BadRequest("missing or empty 'file' part");
+	}
+	// Prefer the explicit filename field; fall back to the uploaded part's own name.
+	var requested = form["filename"].ToString();
+	if (string.IsNullOrWhiteSpace(requested)) requested = file.FileName;
+	// Sanitize: keep only the leaf name, and reject anything that carried a path — Path.GetFileName
+	// strips directory components, so a mismatch means the caller tried to smuggle a path/traversal.
+	var name = Path.GetFileName(requested);
+	if (string.IsNullOrWhiteSpace(name) || name != requested)
+	{
+		return Results.BadRequest("invalid filename (base name only, no path separators)");
+	}
+	var dir = Path.GetFullPath(OBS_IMAGE_DIR);
+	var dest = Path.GetFullPath(Path.Combine(dir, name));
+	// Defense in depth: the resolved path must stay inside OBS_IMAGE_DIR.
+	if (!dest.StartsWith(dir + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+	{
+		return Results.BadRequest("resolved path escapes the image directory");
+	}
+	try
+	{
+		Directory.CreateDirectory(dir);
+		await using var stream = File.Create(dest);
+		await file.CopyToAsync(stream);
+		return Results.Ok($"saved {name} ({file.Length} bytes) to {dir}");
+	}
+	catch (Exception ex)
+	{
+		return Results.InternalServerError(ex.Message);
+	}
+}).DisableAntiforgery();
 
 app.Run();
 
