@@ -2,6 +2,8 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using System.Diagnostics;
+using Newtonsoft.Json.Linq;
+using OBSWebsocketDotNet;
 
 var builder = WebApplication.CreateBuilder(args);
 var OBS_CMD_PATH = Environment.GetEnvironmentVariable("OBS_CMD_PATH");
@@ -61,6 +63,43 @@ IResult RunObs(params string[] obsArgs)
 	return err.Length > 0 ? Results.InternalServerError(err) : Results.Ok(outp);
 }
 
+// Send an Advanced Scene Switcher vendor request over obs-websocket v5 and return its response.
+// obs-cmd has no way to issue a CallVendorRequest, so this is the one route that talks to
+// obs-websocket directly instead of shelling out. It connects per request (matching RunObs's
+// stateless, one-shot model) using the same OBS_WS_PORT/OBS_WS_PW the proxy already holds — no
+// new configuration. The plugin's message-triggered macros do the actual scene/stream work; we
+// only deliver the keyword, so a 200 here means "message delivered", not "macro finished".
+async Task<IResult> RunVendor(string requestType, JObject requestData)
+{
+	var obs = new OBSWebsocket { WSTimeout = TimeSpan.FromSeconds(10) };
+	var connected = new TaskCompletionSource<bool>();
+	void OnConnected(object? s, EventArgs e) => connected.TrySetResult(true);
+	obs.Connected += OnConnected;
+	try
+	{
+		// ConnectAsync returns before the handshake+auth completes; the Connected event (or the
+		// IsConnected flag) is the real ready signal, so we must wait for it before requesting.
+		obs.ConnectAsync($"ws://localhost:{OBS_WS_PORT}", OBS_WS_PW!);
+		var winner = await Task.WhenAny(connected.Task, Task.Delay(TimeSpan.FromSeconds(10)));
+		if (winner != connected.Task || !obs.IsConnected)
+		{
+			return Results.InternalServerError(
+				"obs-websocket connect timed out (is OBS running with the websocket server enabled?)");
+		}
+		var resp = obs.CallVendorRequest("AdvancedSceneSwitcher", requestType, requestData);
+		return Results.Ok(resp?.ToString(Newtonsoft.Json.Formatting.None) ?? "{}");
+	}
+	catch (Exception ex)
+	{
+		return Results.InternalServerError(ex.Message);
+	}
+	finally
+	{
+		obs.Connected -= OnConnected;
+		if (obs.IsConnected) obs.Disconnect();
+	}
+}
+
 // --- Info -------------------------------------------------------------------
 app.MapGet("/info", () => RunObs("info"));
 
@@ -89,6 +128,9 @@ app.MapPost("/scene-item/show", (ObsProxy.SceneItemPack r) => RunObs("scene-item
 app.MapPost("/scene-item/hide", (ObsProxy.SceneItemPack r) => RunObs("scene-item", "disable", r.Scene, r.Source));
 app.MapPost("/scene-item/toggle", (ObsProxy.SceneItemPack r) => RunObs("scene-item", "toggle", r.Scene, r.Source));
 
+// --- Advanced Scene Switcher macros (obs-websocket vendor request) ----------
+app.MapPost("/macro/message", (ObsProxy.MessagePack r) => RunVendor("AdvancedSceneSwitcherMessage", new JObject { ["message"] = r.Message }));
+
 app.Run();
 
 namespace ObsProxy
@@ -97,6 +139,7 @@ namespace ObsProxy
 	public record CollectionPack(string Collection);
 	public record DevicePack(string Device);
 	public record SceneItemPack(string Scene, string Source);
+	public record MessagePack(string Message);
 
 	public class KeepObsCleanService(ILogger<KeepObsCleanService> logger) : BackgroundService
 	{
