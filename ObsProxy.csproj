@@ -12,7 +12,7 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.1" />
     <PackageReference Include="Microsoft.Extensions.Logging.EventLog" Version="10.0.1" />
-	<PackageReference Include="Microsoft.Extensions.Validation" Version="10.0.1" />
+	<PackageReference Include="Microsoft.Extensions.Validation" Version="10.0.16" />
     <!-- Direct obs-websocket v5 client, used only for what obs-cmd cannot do: sending the
          Advanced Scene Switcher vendor request (CallVendorRequest). Everything else still
          shells out to obs-cmd. -->
